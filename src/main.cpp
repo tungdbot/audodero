@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <set>
 #include <random>
+#include <filesystem>
 #include <functional>
 #include <unordered_map>
 #include <unordered_set>
@@ -600,6 +601,7 @@ protected:
 		mk("Undo", 60, menu_selector(StylePopup::onUndo), 150, 48, "GJ_button_04.png");
 		mk("Keep", 60, menu_selector(StylePopup::onKeep), 220, 48, "GJ_button_04.png");
 		mk("Close", 60, menu_selector(StylePopup::onCloseBtn), 390, 48, "GJ_button_06.png");
+		mk("Sprites", 70, menu_selector(StylePopup::onExport), 310, 48, "GJ_button_04.png");
 
 		m_scope = CCMenuItemToggler::createWithStandardSprites(this, menu_selector(StylePopup::onScope), 0.55f);
 		m_scope->toggle(true);
@@ -678,6 +680,55 @@ protected:
 	void onChat(CCObject*) { if (auto p = AutoDecoPopup::create(m_lel)) p->show(); }
 	void onUndo(CCObject*) { undoAdded(m_lel); g_history.clear(); setStatus("Undone"); }
 	void onKeep(CCObject*) { g_added.clear(); g_history.clear(); setStatus("Kept"); }
+
+
+	// Dev tool: renders every deco sprite with its ID into PNG contact sheets, so the styles can be curated by eye.
+	void onExport(CCObject*) {
+		auto& cat = decoCatalog();
+		if (cat.empty()) { setStatus("No sprites found"); return; }
+		auto dir = dirs::getGeodeDir() / "auto-deco-sprites";
+		std::error_code ec;
+		std::filesystem::create_directories(dir, ec);
+
+		constexpr int COLS = 12, ROWS = 8, CELL = 130, PER = COLS * ROWS;
+		int pages = (static_cast<int>(cat.size()) + PER - 1) / PER;
+		int saved = 0;
+		std::string index;
+		for (auto& e : cat) index += fmt::format("{} {}\n", e.id, e.frame);
+		(void)utils::file::writeString(dir / "catalog.txt", index);
+
+		for (int pg = 0; pg < pages; ++pg) {
+			auto rt = CCRenderTexture::create(COLS * CELL, ROWS * CELL);
+			if (!rt) continue;
+			auto root = CCNode::create();
+			root->addChild(CCLayerColor::create({70, 70, 85, 255}, static_cast<GLfloat>(COLS * CELL), static_cast<GLfloat>(ROWS * CELL)), -1);
+			for (int i = 0; i < PER; ++i) {
+				size_t idx = static_cast<size_t>(pg) * PER + i;
+				if (idx >= cat.size()) break;
+				int cx = i % COLS, cy = i / COLS;
+				float bx = static_cast<float>(cx * CELL), by = static_cast<float>((ROWS - 1 - cy) * CELL);
+				auto spr = CCSprite::createWithSpriteFrameName(cat[idx].frame.c_str());
+				if (spr) {
+					auto sz = spr->getContentSize();
+					float m = std::max(1.f, std::max(sz.width, sz.height));
+					spr->setScale(std::min(1.5f, (CELL - 34.f) / m));
+					spr->setPosition({bx + CELL / 2.f, by + CELL / 2.f + 10.f});
+					root->addChild(spr);
+				}
+				auto lb = CCLabelBMFont::create(std::to_string(cat[idx].id).c_str(), "bigFont.fnt");
+				lb->setScale(0.4f);
+				lb->setColor({255, 230, 80});
+				lb->setPosition({bx + CELL / 2.f, by + 10.f});
+				root->addChild(lb);
+			}
+			rt->begin();
+			root->visit();
+			rt->end();
+			auto path = (dir / fmt::format("sheet_{:02}.png", pg + 1)).string();
+			if (rt->saveToFile(path.c_str(), kCCImageFormatPNG)) ++saved;
+		}
+		setStatus(fmt::format("Saved {}/{} sheets", saved, pages));
+	}
 
 	void onDecorate(CCObject*) {
 		if (g_busy) { setStatus("AI is busy"); return; }

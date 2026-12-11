@@ -7,3 +7,6 @@ v1.1: the mod now scans the game's real decoration objects (ID + sprite name) an
 
 
 v1.2: new main screen with a style grid (20 styles), Preview and Decorate (no AI, built from the game's real deco sprites), plus a separate AI Chat window.
+
+
+v1.2.1: 'Sprites' button exports contact sheets of all deco sprites (with IDs) to geode/auto-deco-sprites.

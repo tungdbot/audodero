@@ -7,6 +7,9 @@
 #include <algorithm>
 #include <set>
 #include <random>
+#include <functional>
+#include <unordered_map>
+#include <unordered_set>
 #include <sstream>
 
 using namespace geode::prelude;
@@ -57,7 +60,8 @@ static std::string extractArray(std::string const& s) {
 
 
 // ---------------------------------------------------------------- deco catalog (real IDs + sprite names from the game)
-struct DecoEntry { int id; std::string name; };
+struct DecoEntry { int id; std::string name; std::string frame; };
+static auto& g_frameById = *new std::unordered_map<int, std::string>();
 
 static int g_dbgFrames = 0, g_dbgKept = 0;
 
@@ -83,7 +87,8 @@ static std::vector<DecoEntry>& decoCatalog() {
 		if (bad) continue;
 		if (n.size() > 4 && n.substr(n.size() - 4) == ".png") n.resize(n.size() - 4);
 		if (n.size() > 4 && n.substr(n.size() - 4) == "_001") n.resize(n.size() - 4);
-		cat.push_back({id, n});
+		cat.push_back({id, n, std::string(frame)});
+		g_frameById[id] = frame;
 		g_dbgKept++;
 	}
 	return cat;
@@ -127,6 +132,110 @@ static std::string buildCatalogText(std::string const& styleAndPrompt, size_t li
 	for (auto i : pick) {
 		allowed.insert(cat[i].id);
 		out += fmt::format("{}={}\n", cat[i].id, cat[i].name);
+	}
+	return out;
+}
+
+
+// ---------------------------------------------------------------- style recipes (no AI): real deco sprites picked by keyword
+struct Recipe { char const* name; std::vector<std::string> kw; int chBack; int chMid; float density; };
+static std::vector<Recipe> const& recipes() {
+	static auto& r = *new std::vector<Recipe>{
+		{"Neon Cyber",     {"neon","line","circuit","tech","glow","bar","beam"}, 1004, 1005, 1.0f},
+		{"Underwater",     {"bubble","coral","sea","water","fish","wave","kelp","weed","shell"}, 1007, 1004, 1.0f},
+		{"Medieval Castle",{"castle","tower","brick","wall","torch","banner","pillar","chain","arch","stone"}, 1004, 1002, 1.0f},
+		{"Hell / Lava",    {"lava","fire","skull","chain","spike","rock","flame","ember","bone"}, 1005, 1006, 1.0f},
+		{"Space / Galaxy", {"star","planet","moon","comet","asteroid","ring","galaxy","orbit","sun"}, 1007, 1004, 0.8f},
+		{"Forest",         {"tree","leaf","bush","plant","grass","vine","mushroom","flower","wood"}, 1004, 1002, 1.0f},
+		{"Line Art",       {"line","outline","thin","bar","stroke"}, 1002, 1002, 0.7f},
+		{"Hex Hologram",   {"hex","holo","grid","panel","node","scan"}, 1004, 1005, 0.9f},
+		{"Stained Glass",  {"glass","arch","window","shard","crystal"}, 1005, 1006, 0.8f},
+		{"Chain Gears",    {"gear","chain","pipe","piston","bolt","saw","machine"}, 1004, 1002, 1.0f},
+		{"Tech Beams",     {"beam","pipe","circuit","girder","wire","laser"}, 1004, 1005, 0.9f},
+		{"Winter",         {"snow","ice","pine","flake","mountain","cloud"}, 1004, 1002, 0.9f},
+		{"Candy Toy",      {"candy","toy","brick","block","bubble","heart","star"}, 1005, 1006, 0.9f},
+		{"Ancient Ruins",  {"ruin","pillar","column","crack","moss","vine","rock","stone"}, 1004, 1002, 0.9f},
+		{"Minimal Dark",   {"dot","line","small","thin"}, 1004, 1002, 0.3f},
+		{"Desert",         {"cactus","sand","sun","dune","pyramid","palm","rock"}, 1004, 1002, 0.8f},
+		{"Jungle",         {"jungle","palm","vine","leaf","tiki","tree"}, 1004, 1002, 1.0f},
+		{"Graveyard",      {"grave","cross","skull","bone","tomb","bat","moon"}, 1004, 1002, 0.8f},
+		{"Cloud Sky",      {"cloud","sun","bird","wind","rain"}, 1007, 1004, 0.8f},
+		{"Pixel Retro",    {"pixel","retro","arcade"}, 1004, 1005, 0.9f},
+	};
+	return r;
+}
+static constexpr int STYLES_PER_PAGE = 8;
+
+struct Place { int id; float x, y, rot, sc; int layer; };
+
+static std::vector<int> poolFor(Recipe const& r, int styleIdx) {
+	auto& cat = decoCatalog();
+	std::vector<int> pool;
+	for (auto& e : cat) {
+		auto n = lower(e.name);
+		for (auto& k : r.kw) if (n.find(k) != std::string::npos) { pool.push_back(e.id); break; }
+	}
+	std::mt19937 rng(static_cast<unsigned>(styleIdx * 2654435761u + 17u));
+	auto shuffleCut = [&](std::vector<int>& v, size_t n) {
+		std::shuffle(v.begin(), v.end(), rng);
+		if (v.size() > n) v.resize(n);
+	};
+	if (pool.size() < 6) {
+		pool.clear();
+		for (auto& e : cat) {
+			auto n = lower(e.name);
+			if (n.rfind("d_", 0) == 0 || n.find("deco") != std::string::npos) pool.push_back(e.id);
+		}
+		if (pool.empty()) for (auto& e : cat) pool.push_back(e.id);
+		shuffleCut(pool, 14);
+	} else {
+		shuffleCut(pool, 24);
+	}
+	return pool;
+}
+
+// layer: 0 = far background, 1 = ground clusters, 2 = small front detail, 3 = hanging from the top
+static std::vector<Place> generate(Recipe const& r, int styleIdx, int seed, float x0, float x1, float gy, float ty, int total,
+	std::function<bool(float, float)> const& blocked) {
+	std::vector<Place> out;
+	auto pool = poolFor(r, styleIdx);
+	if (pool.empty() || total <= 0) return out;
+	std::mt19937 rng(static_cast<unsigned>(seed * 7919 + styleIdx));
+	auto rf = [&](float a, float b) { return std::uniform_real_distribution<float>(a, b)(rng); };
+	auto pick = [&]() { return pool[rng() % pool.size()]; };
+	if (x1 - x0 < 300.f) x1 = x0 + 300.f;
+	if (ty - gy < 150.f) ty = gy + 150.f;
+
+	int nBack = total * 35 / 100, nMid = total * 35 / 100, nFront = total * 20 / 100;
+	int nTop = total - nBack - nMid - nFront;
+
+	auto push = [&](int layer, float x, float y, float rot, float sc, bool checkBlock) {
+		if (checkBlock && blocked && blocked(x, y)) return false;
+		out.push_back({pick(), x, y, rot, sc, layer});
+		return true;
+	};
+
+	// far background: big, scattered, behind everything
+	for (int i = 0, tries = 0; i < nBack && tries < nBack * 3; ++tries) {
+		if (push(0, rf(x0, x1), rf(gy, ty), rf(-20.f, 20.f), rf(1.6f, 3.2f), false)) ++i;
+	}
+	// ground clusters: groups of 3-6 pieces standing on the ground
+	for (int made = 0, guard = 0; made < nMid && guard < nMid * 4; ++guard) {
+		float cx = rf(x0, x1);
+		int n = 3 + static_cast<int>(rng() % 4);
+		for (int k = 0; k < n && made < nMid; ++k) {
+			float x = cx + rf(-90.f, 90.f);
+			float y = gy + rf(0.f, 60.f);
+			if (push(1, x, y, rf(-8.f, 8.f), rf(0.9f, 1.8f), true)) ++made;
+		}
+	}
+	// small front details along the ground
+	for (int i = 0, tries = 0; i < nFront && tries < nFront * 3; ++tries) {
+		if (push(2, rf(x0, x1), gy + rf(0.f, 30.f), rf(-30.f, 30.f), rf(0.5f, 1.1f), true)) ++i;
+	}
+	// hanging from the top
+	for (int i = 0, tries = 0; i < nTop && tries < nTop * 3; ++tries) {
+		if (push(3, rf(x0, x1), ty - rf(0.f, 60.f), rf(-10.f, 10.f), rf(1.0f, 2.2f), true)) ++i;
 	}
 	return out;
 }
@@ -189,7 +298,7 @@ protected:
 			g_history.clear();
 			g_lastLel = lel;
 		}
-		this->setTitle("Auto Deco");
+		this->setTitle("AI Chat");
 
 		float w = m_size.width, h = m_size.height;
 
@@ -443,6 +552,208 @@ public:
 	}
 };
 
+// ---------------------------------------------------------------- main style popup (no AI): grid + preview + decorate
+class StylePopup : public Popup {
+protected:
+	Ref<LevelEditorLayer> m_lel;
+	CCMenuItemToggler* m_scope = nullptr;
+	CCNode* m_preview = nullptr;
+	CCLabelBMFont* m_selLabel = nullptr;
+	CCLabelBMFont* m_pageLabel = nullptr;
+	CCLabelBMFont* m_status = nullptr;
+	std::vector<CCMenuItemSpriteExtra*> m_gridBtns;
+	int m_style = 0, m_page = 0, m_seed = 1;
+
+	bool init(LevelEditorLayer* lel) {
+		if (!Popup::init(440.f, 290.f)) return false;
+		m_lel = lel;
+		if (g_lastLel != lel) { g_added.clear(); g_history.clear(); g_lastLel = lel; }
+		this->setTitle("Auto Deco");
+		float h = m_size.height;
+
+		// page arrows + label
+		auto la = CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png"); la->setScale(0.5f);
+		auto ra = CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png"); ra->setScale(0.5f); ra->setFlipX(true);
+		m_buttonMenu->addChildAtPosition(CCMenuItemSpriteExtra::create(la, this, menu_selector(StylePopup::onPagePrev)), Anchor::BottomLeft, {40, 100});
+		m_buttonMenu->addChildAtPosition(CCMenuItemSpriteExtra::create(ra, this, menu_selector(StylePopup::onPageNext)), Anchor::BottomLeft, {185, 100});
+		m_pageLabel = CCLabelBMFont::create("1/1", "goldFont.fnt");
+		m_pageLabel->setScale(0.5f);
+		m_mainLayer->addChildAtPosition(m_pageLabel, Anchor::BottomLeft, {112, 100});
+
+		// preview panel
+		m_preview = CCNode::create();
+		m_mainLayer->addChildAtPosition(m_preview, Anchor::BottomLeft, {235, 135});
+		m_selLabel = CCLabelBMFont::create("", "goldFont.fnt");
+		m_selLabel->setScale(0.5f);
+		m_mainLayer->addChildAtPosition(m_selLabel, Anchor::BottomLeft, {330, 122});
+		m_status = CCLabelBMFont::create("", "chatFont.fnt");
+		m_status->setScale(0.6f);
+		m_mainLayer->addChildAtPosition(m_status, Anchor::BottomLeft, {330, 100});
+
+		auto mk = [&](char const* t, float width, SEL_MenuHandler sel, float x, float y, char const* tex = "GJ_button_01.png") {
+			auto spr = ButtonSprite::create(t, static_cast<int>(width), true, "bigFont.fnt", tex, 26.f, 0.55f);
+			m_buttonMenu->addChildAtPosition(CCMenuItemSpriteExtra::create(spr, this, sel), Anchor::BottomLeft, {x, y});
+		};
+		mk("Preview", 80, menu_selector(StylePopup::onPreview), 280, 76, "GJ_button_04.png");
+		mk("Decorate", 80, menu_selector(StylePopup::onDecorate), 380, 76);
+		mk("AI Chat", 80, menu_selector(StylePopup::onChat), 60, 48, "GJ_button_02.png");
+		mk("Undo", 60, menu_selector(StylePopup::onUndo), 150, 48, "GJ_button_04.png");
+		mk("Keep", 60, menu_selector(StylePopup::onKeep), 220, 48, "GJ_button_04.png");
+		mk("Close", 60, menu_selector(StylePopup::onCloseBtn), 390, 48, "GJ_button_06.png");
+
+		m_scope = CCMenuItemToggler::createWithStandardSprites(this, menu_selector(StylePopup::onScope), 0.55f);
+		m_scope->toggle(true);
+		m_buttonMenu->addChildAtPosition(m_scope, Anchor::BottomLeft, {28, 20});
+		auto lbl = CCLabelBMFont::create("Whole level (untick = selected only)", "bigFont.fnt");
+		lbl->setScale(0.3f);
+		lbl->setAnchorPoint({0, 0.5f});
+		m_mainLayer->addChildAtPosition(lbl, Anchor::BottomLeft, {44, 20});
+
+		(void)h;
+		this->rebuildGrid();
+		this->redrawPreview();
+		return true;
+	}
+
+	int pageCount() const { return (static_cast<int>(recipes().size()) + STYLES_PER_PAGE - 1) / STYLES_PER_PAGE; }
+
+	void rebuildGrid() {
+		for (auto b : m_gridBtns) b->removeFromParent();
+		m_gridBtns.clear();
+		float h = m_size.height;
+		for (int i = 0; i < STYLES_PER_PAGE; ++i) {
+			int idx = m_page * STYLES_PER_PAGE + i;
+			if (idx >= static_cast<int>(recipes().size())) break;
+			std::string name = recipes()[idx].name;
+			if (idx == m_style) name = "> " + name;
+			auto spr = ButtonSprite::create(name.c_str(), 100, true, "bigFont.fnt", idx == m_style ? "GJ_button_02.png" : "GJ_button_04.png", 24.f, 0.4f);
+			auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(StylePopup::onPick));
+			btn->setTag(idx);
+			float x = (i % 2 == 0) ? 62.f : 170.f;
+			float y = h - 58.f - (i / 2) * 32.f;
+			m_buttonMenu->addChildAtPosition(btn, Anchor::BottomLeft, {x, y});
+			m_gridBtns.push_back(btn);
+		}
+		m_pageLabel->setString(fmt::format("{}/{}", m_page + 1, pageCount()).c_str());
+		m_selLabel->setString(recipes()[m_style].name);
+	}
+
+	void redrawPreview() {
+		m_preview->removeAllChildren();
+		auto bg = CCLayerColor::create({18, 16, 44, 255}, 190.f, 110.f);
+		m_preview->addChild(bg, 0);
+		auto ground = CCLayerColor::create({60, 60, 70, 255}, 190.f, 12.f);
+		m_preview->addChild(ground, 5);
+
+		auto const& r = recipes()[m_style];
+		auto items = generate(r, m_style, m_seed, 0.f, 900.f, 0.f, 330.f, 70, nullptr);
+		float k = 190.f / 900.f;
+		for (auto& p : items) {
+			auto it = g_frameById.find(p.id);
+			if (it == g_frameById.end()) continue;
+			auto spr = CCSprite::createWithSpriteFrameName(it->second.c_str());
+			if (!spr) continue;
+			float px = p.x * k, py = 12.f + p.y * k;
+			if (px < 0 || px > 190.f || py < 0 || py > 110.f) continue;
+			spr->setPosition({px, py});
+			spr->setRotation(p.rot);
+			spr->setScale(std::min(0.6f, k * p.sc * 1.6f));
+			if (p.layer == 0) spr->setOpacity(150);
+			m_preview->addChild(spr, p.layer == 0 ? 1 : (p.layer == 3 ? 3 : 2 + p.layer));
+		}
+	}
+
+	void onPick(CCObject* s) {
+		m_style = static_cast<CCNode*>(s)->getTag();
+		m_seed = 1;
+		this->rebuildGrid();
+		this->redrawPreview();
+		setStatus("");
+	}
+	void onPagePrev(CCObject*) { m_page = (m_page + pageCount() - 1) % pageCount(); rebuildGrid(); }
+	void onPageNext(CCObject*) { m_page = (m_page + 1) % pageCount(); rebuildGrid(); }
+	void onPreview(CCObject*) { m_seed++; redrawPreview(); setStatus("New preview"); }
+	void onScope(CCObject*) {}
+	void onCloseBtn(CCObject*) { this->onClose(nullptr); }
+	void onChat(CCObject*) { if (auto p = AutoDecoPopup::create(m_lel)) p->show(); }
+	void onUndo(CCObject*) { undoAdded(m_lel); g_history.clear(); setStatus("Undone"); }
+	void onKeep(CCObject*) { g_added.clear(); g_history.clear(); setStatus("Kept"); }
+
+	void onDecorate(CCObject*) {
+		if (g_busy) { setStatus("AI is busy"); return; }
+		undoAdded(m_lel);
+		g_history.clear();
+
+		// gather gameplay objects (bounds + a coarse grid used to keep decoration off them)
+		CCArray* arr = m_scope->isToggled() ? m_lel->m_objects : m_lel->m_editorUI->getSelectedObjects();
+		std::unordered_set<long long> cells;
+		float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+		int gameplay = 0;
+		auto key = [](int cx, int cy) { return (static_cast<long long>(cx) << 32) ^ static_cast<unsigned int>(cy); };
+		if (arr) {
+			for (auto obj : CCArrayExt<GameObject*>(arr)) {
+				if (!obj || obj->m_objectType == GameObjectType::Decoration) continue;
+				float x = obj->getPositionX(), y = obj->getPositionY();
+				minX = std::min(minX, x); maxX = std::max(maxX, x);
+				minY = std::min(minY, y); maxY = std::max(maxY, y);
+				cells.insert(key(static_cast<int>(std::floor(x / 45.f)), static_cast<int>(std::floor(y / 45.f))));
+				++gameplay;
+			}
+		}
+		float x0 = 0.f, x1 = 1800.f, gy = 0.f, ty = 330.f;
+		if (gameplay > 0) {
+			x0 = minX - 240.f; x1 = maxX + 240.f;
+			gy = std::max(0.f, minY - 15.f);
+			ty = maxY + 270.f;
+		}
+		auto blocked = [&](float x, float y) {
+			int cx = static_cast<int>(std::floor(x / 45.f)), cy = static_cast<int>(std::floor(y / 45.f));
+			for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy)
+				if (cells.count(key(cx + dx, cy + dy))) return true;
+			return false;
+		};
+
+		auto mod = Mod::get();
+		int maxObjs = static_cast<int>(mod->getSettingValue<int64_t>("max-objects"));
+		auto const& r = recipes()[m_style];
+		int total = std::max(10, static_cast<int>(maxObjs * r.density));
+		auto items = generate(r, m_style, m_seed, x0, x1, gy, ty, total, blocked);
+		if (items.empty()) { setStatus("No deco sprites found"); return; }
+
+		int added = 0, skipped = 0;
+		for (auto& p : items) {
+			auto obj = m_lel->createObject(p.id, ccp(p.x, p.y), false);
+			if (!obj) { skipped++; continue; }
+			if (obj->m_objectType != GameObjectType::Decoration) {
+				m_lel->removeObject(obj, true);
+				skipped++;
+				continue;
+			}
+			obj->setRotation(p.rot);
+			if (p.sc > 0.05f && p.sc < 10.f && p.sc != 1.f) {
+				obj->updateCustomScaleX(p.sc);
+				obj->updateCustomScaleY(p.sc);
+			}
+			obj->m_zLayer = (p.layer == 0) ? ZLayer::B3 : (p.layer == 2 ? ZLayer::B1 : ZLayer::B2);
+			int ch = (p.layer == 0) ? r.chBack : r.chMid;
+			if (ch > 0 && obj->m_baseColor) obj->m_baseColor->m_colorID = ch;
+			g_added.push_back(obj);
+			added++;
+		}
+		setStatus(fmt::format("Added {} ({} skipped)", added, skipped));
+	}
+
+public:
+	void setStatus(std::string const& s) { if (m_status) m_status->setString(s.c_str()); }
+
+	static StylePopup* create(LevelEditorLayer* lel) {
+		auto ret = new StylePopup();
+		if (ret->init(lel)) { ret->autorelease(); return ret; }
+		delete ret;
+		return nullptr;
+	}
+};
+
 // ---------------------------------------------------------------- editor button
 class $modify(AutoDecoPause, EditorPauseLayer) {
 	bool init(LevelEditorLayer* lel) {
@@ -464,6 +775,6 @@ class $modify(AutoDecoPause, EditorPauseLayer) {
 	void onAutoDeco(CCObject*) {
 		auto lel = m_editorLayer;
 		this->onResume(nullptr);
-		if (auto popup = AutoDecoPopup::create(lel)) popup->show();
+		if (auto popup = StylePopup::create(lel)) popup->show();
 	}
 };

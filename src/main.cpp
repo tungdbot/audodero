@@ -59,23 +59,32 @@ static std::string extractArray(std::string const& s) {
 // ---------------------------------------------------------------- deco catalog (real IDs + sprite names from the game)
 struct DecoEntry { int id; std::string name; };
 
+static int g_dbgFrames = 0, g_dbgKept = 0;
+
 static std::vector<DecoEntry>& decoCatalog() {
 	static auto& cat = *new std::vector<DecoEntry>();
 	static bool built = false;
-	if (built) return cat;
+	if (built && !cat.empty()) return cat;
 	built = true;
+	cat.clear();
+	g_dbgFrames = 0; g_dbgKept = 0;
 	auto tb = ObjectToolbox::sharedState();
-	auto cache = CCSpriteFrameCache::get();
-	for (int id = 1; id <= 2100; ++id) {
+	// names that are clearly gameplay / editor stuff, never decoration
+	static char const* const BLOCK[] = {"edit_", "trigger", "portal", "pad_", "ring_", "orb", "coin", "spike", "saw", "gravity", "speed", "player", "icon", "square_", "slope", "boost", "dash", "teleport", "end_", "start", "arrow", "checkpoint"};
+	for (int id = 1; id <= 3000; ++id) {
 		char const* frame = tb->intKeyToFrame(id);
 		if (!frame || !*frame) continue;
-		if (!cache->spriteFrameByName(frame)) continue;
-		auto o = GameObject::createWithKey(id);
-		if (!o || o->m_objectType != GameObjectType::Decoration) continue;
+		g_dbgFrames++;
 		std::string n = frame;
+		std::string ln;
+		for (char c : n) ln += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		bool bad = false;
+		for (auto w : BLOCK) if (ln.find(w) != std::string::npos) { bad = true; break; }
+		if (bad) continue;
 		if (n.size() > 4 && n.substr(n.size() - 4) == ".png") n.resize(n.size() - 4);
 		if (n.size() > 4 && n.substr(n.size() - 4) == "_001") n.resize(n.size() - 4);
 		cat.push_back({id, n});
+		g_dbgKept++;
 	}
 	return cat;
 }
@@ -295,7 +304,7 @@ protected:
 				std::string seed = std::string(STYLES[m_style].name) + " " + STYLES[m_style].desc + " " + prompt;
 				g_allowed.clear();
 				auto catalog = buildCatalogText(seed, 700, g_allowed);
-				if (catalog.empty()) { setStatus("Could not read the game's decoration list."); return; }
+				if (catalog.empty()) { setStatus(fmt::format("Could not read the game's decoration list (frames {}, kept {}). Send this screenshot to the developer.", g_dbgFrames, g_dbgKept)); return; }
 				for (int id : deco) g_allowed.insert(id);
 				{ std::stringstream ss(extra); std::string tok; while (std::getline(ss, tok, ',')) { try { g_allowed.insert(std::stoi(tok)); } catch (...) {} } }
 				userMsg += "AVAILABLE decoration objects, one per line as id=spritename (names describe the shape; pick ONLY from this list):\n" + catalog;

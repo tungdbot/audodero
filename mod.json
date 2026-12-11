@@ -6,7 +6,7 @@
 		"mac": "*",
 		"ios": "*"
 	},
-	"version": "v1.0.0",
+	"version": "v1.1.0",
 	"id": "autodec.auto-deco",
 	"name": "Auto Deco",
 	"developer": "Tun5508",
@@ -41,9 +41,9 @@
 		"max-objects": {
 			"type": "int",
 			"name": "Max new objects",
-			"default": 80,
+			"default": 12000,
 			"min": 5,
-			"max": 400
+			"max": 30000
 		},
 		"model-custom": {
 			"type": "string",

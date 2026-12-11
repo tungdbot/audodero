@@ -6,6 +6,7 @@
 #include <Geode/ui/TextInput.hpp>
 #include <algorithm>
 #include <set>
+#include <random>
 #include <sstream>
 
 using namespace geode::prelude;
@@ -36,6 +37,7 @@ static constexpr int NSTYLES = sizeof(STYLES) / sizeof(STYLES[0]);
 static auto& g_added = *new std::vector<Ref<GameObject>>();
 static auto& g_history = *new std::vector<matjson::Value>();
 static auto& g_holder = *new async::TaskHolder<web::WebResponse>();
+static auto& g_allowed = *new std::set<int>();
 static bool g_busy = false;
 static LevelEditorLayer* g_lastLel = nullptr;
 
@@ -51,6 +53,73 @@ static std::string extractArray(std::string const& s) {
 	auto b = s.rfind(']');
 	if (a == std::string::npos || b == std::string::npos || b < a) return "";
 	return s.substr(a, b - a + 1);
+}
+
+
+// ---------------------------------------------------------------- deco catalog (real IDs + sprite names from the game)
+struct DecoEntry { int id; std::string name; };
+
+static std::vector<DecoEntry>& decoCatalog() {
+	static auto& cat = *new std::vector<DecoEntry>();
+	static bool built = false;
+	if (built) return cat;
+	built = true;
+	auto tb = ObjectToolbox::sharedState();
+	auto cache = CCSpriteFrameCache::get();
+	for (int id = 1; id <= 2100; ++id) {
+		char const* frame = tb->intKeyToFrame(id);
+		if (!frame || !*frame) continue;
+		if (!cache->spriteFrameByName(frame)) continue;
+		auto o = GameObject::createWithKey(id);
+		if (!o || o->m_objectType != GameObjectType::Decoration) continue;
+		std::string n = frame;
+		if (n.size() > 4 && n.substr(n.size() - 4) == ".png") n.resize(n.size() - 4);
+		if (n.size() > 4 && n.substr(n.size() - 4) == "_001") n.resize(n.size() - 4);
+		cat.push_back({id, n});
+	}
+	return cat;
+}
+
+static std::string lower(std::string s) {
+	for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	return s;
+}
+
+// Pick up to `limit` catalog entries: first those whose sprite name matches words of the style/prompt, then an even sample of the rest.
+static std::string buildCatalogText(std::string const& styleAndPrompt, size_t limit, std::set<int>& allowed) {
+	auto& cat = decoCatalog();
+	std::vector<std::string> words;
+	{
+		std::string w;
+		for (char ch : lower(styleAndPrompt) + " ") {
+			if (std::isalpha(static_cast<unsigned char>(ch))) { w += ch; continue; }
+			if (w.size() >= 4) {
+				if (w.back() == 's' && w.size() > 4) w.pop_back();
+				words.push_back(w);
+			}
+			w.clear();
+		}
+	}
+	std::vector<size_t> hits, rest;
+	for (size_t i = 0; i < cat.size(); ++i) {
+		auto n = lower(cat[i].name);
+		bool hit = false;
+		for (auto& w : words) if (n.find(w) != std::string::npos) { hit = true; break; }
+		(hit ? hits : rest).push_back(i);
+	}
+	std::vector<size_t> pick;
+	for (size_t i = 0; i < hits.size() && pick.size() < limit * 2 / 3; ++i) pick.push_back(hits[i]);
+	size_t room = limit > pick.size() ? limit - pick.size() : 0;
+	if (!rest.empty() && room) {
+		size_t step = std::max<size_t>(1, rest.size() / room);
+		for (size_t i = 0; i < rest.size() && pick.size() < limit; i += step) pick.push_back(rest[i]);
+	}
+	std::string out;
+	for (auto i : pick) {
+		allowed.insert(cat[i].id);
+		out += fmt::format("{}={}\n", cat[i].id, cat[i].name);
+	}
+	return out;
 }
 
 static void undoAdded(LevelEditorLayer* lel) {
@@ -88,7 +157,8 @@ static std::string summarize(LevelEditorLayer* lel, bool whole, std::set<int>& d
 	for (size_t i = 0; i < pts.size(); i += step) {
 		out += fmt::format("{} {:.0f} {:.0f} {:.0f}\n", pts[i].id, pts[i].x, pts[i].y, pts[i].r);
 	}
-	out += "(format per line: id x y rotation)";
+	out += "(format per line: id x y rotation)\n";
+	out += fmt::format("Allowed decoration area: x {:.0f}..{:.0f}, y {:.0f}..{:.0f}.", minX - 240.f, maxX + 240.f, std::max(0.f, minY - 120.f), maxY + 360.f);
 	return out;
 }
 
@@ -221,26 +291,42 @@ protected:
 			if (!prompt.empty()) userMsg += "User request: " + prompt + "\n";
 			if (!palette.empty()) userMsg += "Decoration IDs already used in this level: " + palette + "\n";
 			if (!extra.empty()) userMsg += "Extra allowed decoration IDs: " + extra + "\n";
+			{
+				std::string seed = std::string(STYLES[m_style].name) + " " + STYLES[m_style].desc + " " + prompt;
+				g_allowed.clear();
+				auto catalog = buildCatalogText(seed, 700, g_allowed);
+				if (catalog.empty()) { setStatus("Could not read the game's decoration list."); return; }
+				for (int id : deco) g_allowed.insert(id);
+				{ std::stringstream ss(extra); std::string tok; while (std::getline(ss, tok, ',')) { try { g_allowed.insert(std::stoi(tok)); } catch (...) {} } }
+				userMsg += "AVAILABLE decoration objects, one per line as id=spritename (names describe the shape; pick ONLY from this list):\n" + catalog;
+			}
 			userMsg += sum;
 		} else {
 			userMsg = "Change request: " + prompt + "\nReturn the COMPLETE new JSON array; it replaces the previous one.";
 		}
 
 		std::string system =
-			"You are a Geometry Dash 2.2 level decorator. Reply with ONLY a JSON array, no prose, no code fences. "
-			"Each element: {\"id\":int,\"x\":number,\"y\":number,\"rot\":number,\"scale\":number}. "
-			"Use ONLY decoration object IDs (no blocks, spikes, portals, pads, orbs or triggers). "
-			"Coordinates are editor units (30 = 1 block). Decorate behind and around the gameplay objects, "
-			"never blocking the player's path, spread over the whole x range. "
-			"Return at most " + std::to_string(maxObjs) + " objects.";
+				"You are a Geometry Dash 2.2 level decorator. Reply with ONLY a JSON array, no prose, no code fences. "
+				"Each element: {\"id\":int,\"x\":number,\"y\":number,\"rot\":number,\"scale\":number, "
+				"\"repeat\":int (optional, default 1), \"dx\":number, \"dy\":number (step between copies), "
+				"\"drot\":number (rotation added per copy), \"dscale\":number (scale added per copy), "
+				"\"jx\":number, \"jy\":number (random offset +-, for natural look)}. "
+				"The mod expands every element into 'repeat' copies, so you do NOT list every object: write at most 200 elements "
+				"and use repeat/dx/dy to fill space with rows, columns, walls, diagonals and scattered fields. "
+				"Use ONLY ids from the AVAILABLE list in the user message; choose sprite names that fit the requested theme. "
+				"Coordinates are editor units (30 = 1 block). Build recognizable, dense scenes of the requested theme "
+				"(towers = stacked pieces, walls = rows, torches at regular spacing, many layers of depth), "
+				"use varied scale (0.5-2.5) and rotation, stay inside the 'Allowed decoration area', "
+				"spread over the whole x range, and keep patterns away from the gameplay objects so the player's path stays clear. "
+				"Target a total of about " + std::to_string(maxObjs) + " objects after expansion (never more).";
 
-		bool anthropic = url.find("anthropic.com") != std::string::npos;
+			bool anthropic = url.find("anthropic.com") != std::string::npos;
 
 		matjson::Value body;
 		body["model"] = model;
 		std::vector<matjson::Value> msgs;
 		if (anthropic) {
-			body["max_tokens"] = 8000;
+			body["max_tokens"] = 16000;
 			body["system"] = system;
 		} else {
 			msgs.push_back(makeMsg("system", system));
@@ -289,30 +375,43 @@ protected:
 				auto arr = parsed.unwrap().asArray().unwrap();
 
 				int added = 0, skipped = 0;
-				for (auto& o : arr) {
-					if (added >= maxObjs) break;
-					int id = static_cast<int>(o["id"].asInt().unwrapOr(0));
-					float x = static_cast<float>(o["x"].asDouble().unwrapOr(0.0));
-					float y = static_cast<float>(o["y"].asDouble().unwrapOr(0.0));
-					float rot = static_cast<float>(o["rot"].asDouble().unwrapOr(0.0));
-					float sc = static_cast<float>(o["scale"].asDouble().unwrapOr(1.0));
-					if (id <= 0) { skipped++; continue; }
-					auto obj = lel->createObject(id, ccp(x, y), false);
-					if (!obj) { skipped++; continue; }
-					if (obj->m_objectType != GameObjectType::Decoration) {
-						lel->removeObject(obj, true); // never let the AI add gameplay objects
-						skipped++;
-						continue;
+					std::set<int> badIds;
+					std::mt19937 rng(12345);
+					auto jit = [&](float j) { return j > 0.f ? std::uniform_real_distribution<float>(-j, j)(rng) : 0.f; };
+					for (auto& o : arr) {
+						if (added >= maxObjs) break;
+						int id = static_cast<int>(o["id"].asInt().unwrapOr(0));
+						if (id <= 0 || badIds.count(id) || (!g_allowed.empty() && !g_allowed.count(id))) { skipped++; continue; }
+						float x = static_cast<float>(o["x"].asDouble().unwrapOr(0.0));
+						float y = static_cast<float>(o["y"].asDouble().unwrapOr(0.0));
+						float rot = static_cast<float>(o["rot"].asDouble().unwrapOr(0.0));
+						float sc = static_cast<float>(o["scale"].asDouble().unwrapOr(1.0));
+						int rep = std::clamp(static_cast<int>(o["repeat"].asInt().unwrapOr(1)), 1, 5000);
+						float dx = static_cast<float>(o["dx"].asDouble().unwrapOr(0.0));
+						float dy = static_cast<float>(o["dy"].asDouble().unwrapOr(0.0));
+						float drot = static_cast<float>(o["drot"].asDouble().unwrapOr(0.0));
+						float dsc = static_cast<float>(o["dscale"].asDouble().unwrapOr(0.0));
+						float jx = static_cast<float>(o["jx"].asDouble().unwrapOr(0.0));
+						float jy = static_cast<float>(o["jy"].asDouble().unwrapOr(0.0));
+						for (int k = 0; k < rep && added < maxObjs; ++k) {
+							auto obj = lel->createObject(id, ccp(x + dx * k + jit(jx), y + dy * k + jit(jy)), false);
+							if (!obj) { skipped++; badIds.insert(id); break; }
+							if (obj->m_objectType != GameObjectType::Decoration) {
+								lel->removeObject(obj, true); // never let the AI add gameplay objects
+								skipped++; badIds.insert(id);
+								break;
+							}
+							obj->setRotation(rot + drot * k);
+							float s2 = sc + dsc * k;
+							if (s2 > 0.05f && s2 < 10.f && s2 != 1.f) {
+								obj->updateCustomScaleX(s2);
+								obj->updateCustomScaleY(s2);
+							}
+							g_added.push_back(obj);
+							added++;
+						}
 					}
-					obj->setRotation(rot);
-					if (sc > 0.05f && sc < 10.f && sc != 1.f) {
-						obj->updateCustomScaleX(sc);
-						obj->updateCustomScaleY(sc);
-					}
-					g_added.push_back(obj);
-					added++;
-				}
-				g_history.push_back(makeMsg("user", userMsg));
+					g_history.push_back(makeMsg("user", userMsg));  // contains the catalog, so follow-ups keep the same ID list
 				g_history.push_back(makeMsg("assistant", text));
 				report(fmt::format("Done! Added {} objects ({} rejected).\nPress View to look, Undo to remove, Keep to finish, or type a change and Send.", added, skipped));
 			}
